@@ -67,6 +67,24 @@ RETRIEVE_SHARE_PREWRITE = min(1.0, max(0.0, float(os.environ.get("NOVA_RETRIEVE_
 LOCAL_CAP_PREWRITE = 0.45
 ENTROPY_ACQ_SHARE = min(0.5, max(0.0, float(os.environ.get("NOVA_ENTROPY_SHARE", "0.22"))))
 ENTROPY_STARVE_H = 0.305  # below this, value-greedy packs rarely repair to 0.35
+# Keep the starvation response alive after the first write, for as long as the
+# measured pool is actually starved. See Miner._entropy_starved.
+STARVE_AFTER_WRITE = os.environ.get("NOVA_STARVE_AFTER_WRITE", "1") not in (
+    "0", "false", "False", "no", "")
+# Two-stage oracle reads. The target reading alone correlates ~0.81 with a
+# molecule's final value, so paying for both antitargets before knowing the
+# target affinity spends two thirds of the budget on molecules that will be
+# discarded. Screen at target depth, promote the best fraction to full depth.
+# Measured offline on epoch 20787 at equal pair budget, selected by this
+# miner's own portfolio code and checked by the validator: keep=0.50 +0.107,
+# keep=0.33 +0.132, keep=0.25 +0.133 on the submitted score.
+SCREEN = os.environ.get("NOVA_SCREEN", "1") not in ("0", "false", "False", "no", "")
+SCREEN_KEEP = min(1.0, max(0.05, float(os.environ.get("NOVA_SCREEN_KEEP", "0.33"))))
+# Never promote so few that a round stops informing the surrogate.
+SCREEN_KEEP_MIN = int(os.environ.get("NOVA_SCREEN_KEEP_MIN", "4"))
+# The first rounds are the surrogate's only evidence; read them at full depth.
+SCREEN_FROM_ROUND = int(os.environ.get("NOVA_SCREEN_FROM_ROUND", "2"))
+SCREEN_MIN_BATCH = int(os.environ.get("NOVA_SCREEN_MIN_BATCH", "8"))
 RXN_TEMP = 0.50
 # E5 shadow-uplift: oracle share for portfolio-feasible replacements (after first measured write).
 PORTFOLIO_SHARE = min(0.45, max(0.0, float(os.environ.get("NOVA_PORTFOLIO_SHARE", "0.30"))))
@@ -287,8 +305,27 @@ class Miner:
 
         Empirically: H≈0.24 cannot pack; H≈0.32 packs via swaps; H≈0.44 over-diversifies.
         Novelty fires only below ENTROPY_STARVE_H.
+
+        A written portfolio used to end starvation on its own. It does not mean
+        the measured pool became diverse: the selector reaches the 0.35 line by
+        paying for entropy in value, so a write is evidence that entropy was
+        expensive, not that it was plentiful. Measured on epoch 20787, the
+        greedy leader entropy fell 0.361 -> 0.234 over the run while every write
+        sat exactly on the line, and the submitted set gave up 0.296 of mean
+        value against the pool's own top 100. Closing the gate at the first
+        write (at 420s of 3600s) is what let that happen: it returns retrieval
+        to 0.75, re-sharpens the reaction priors and drops AP-novelty, so the
+        elites collapse onto a couple of reactions just when diversity is what
+        the submission is short of. ENTROPY_STARVE_H still guards the other
+        side, since nothing here fires once entropy is comfortable.
+
+        Measured effect, 8 paired seeds on epoch 20787 (nova-lab/reports):
+        the typical run gains little (median +0.037) but collapsed runs are
+        largely prevented - on the seed where the gated build fell to 1.726
+        this reaches 2.135. Read it as variance reduction, not as a higher
+        expected score.
         """
-        if self.written_names:
+        if self.written_names and not STARVE_AFTER_WRITE:
             return False
         if len(self.scored) < self.n_final:
             return False
@@ -689,16 +726,91 @@ class Miner:
 
     def _score(self, batch):
         started = time.time()
-        rows, error = self._score_chunk(batch, self.targets + self.antitargets, 0)
+        if self._screening(len(batch)):
+            rows, error = self._score_screened(batch)
+        else:
+            rows, error = self._score_chunk(batch, self.targets + self.antitargets, 0)
         return rows, time.time() - started, error
 
+    def _screening(self, n: int) -> bool:
+        """Whether this batch is worth reading in two stages.
+
+        Only with antitargets to defer, only once the surrogate has something
+        to rank by, and only for batches big enough that a survivor fraction is
+        still a useful number of molecules.
+        """
+        return (SCREEN and bool(self.antitargets)
+                and len(self.ledger["rounds"]) >= SCREEN_FROM_ROUND
+                and n >= SCREEN_MIN_BATCH)
+
+    def _score_screened(self, batch):
+        """Read the targets for everything, the antitargets only for survivors.
+
+        A molecule's value needs every protein, so only survivors can be
+        submitted. The trade is deliberate: one pair buys a reading that
+        correlates ~0.81 with the final value, so screening n molecules and
+        paying full depth for the best fraction puts more good molecules in the
+        pool than reading n/1 at full depth, for the same number of pairs.
+
+        Returns rows in the full-depth shape the caller already expects, with
+        None for screened-out molecules, so nothing downstream changes.
+        """
+        n_t, n_a = len(self.targets), len(self.antitargets)
+        first, error = self._score_chunk(batch, self.targets, 0)
+        if first is None:
+            return None, error
+
+        # Rank by the target reading alone. A molecule whose target read failed
+        # cannot be ranked and is dropped rather than promoted blind.
+        ranked = []
+        for i, row in enumerate(batch):
+            got = first[i] if isinstance(first, list) and i < len(first) else None
+            decoded = score_row(got, n_t, 0, self.anti_w)
+            if decoded is None or (isinstance(got, dict)
+                                   and got.get("smiles", row["smiles"]) != row["smiles"]):
+                continue
+            # Keep the oracle's own metric dicts, not the combined values: the
+            # caller decodes the merged row with score_row, which needs them raw.
+            ranked.append((decoded[0], i, list(got["scores"])))
+        self.ledger["screened"] = self.ledger.get("screened", 0) + len(batch)
+        if not ranked:
+            return [None] * len(batch), error
+
+        keep = max(SCREEN_KEEP_MIN, int(round(SCREEN_KEEP * len(ranked))))
+        keep = min(keep, len(ranked))
+        ranked.sort(key=lambda item: -item[0])
+        survivors = ranked[:keep]
+        self.ledger["screened_out"] = (self.ledger.get("screened_out", 0)
+                                       + len(batch) - len(survivors))
+
+        second, error2 = self._score_chunk([batch[i] for _, i, _ in survivors],
+                                           self.antitargets, 0)
+        error = error or error2
+        rows = [None] * len(batch)
+        for slot, (_, i, target_metrics) in enumerate(survivors):
+            got = second[slot] if isinstance(second, list) and slot < len(second) else None
+            metrics = got.get("scores") if isinstance(got, dict) else None
+            if not isinstance(metrics, list) or len(metrics) != n_a:
+                continue
+            # Re-emit the full-depth row the caller decodes, target metrics
+            # first, so score_row recomputes the value exactly as before.
+            rows[i] = {"smiles": batch[i]["smiles"],
+                       "scores": target_metrics + list(metrics)}
+        # A molecule we chose not to pay for is not a failed read: taking it out
+        # of the pool stops the caller queueing it for a retry.
+        for _, i, _ in ranked[keep:]:
+            batch[i]["retried"] = True
+        log(f"screen: {len(batch)} read at depth {n_t}, {len(survivors)} promoted "
+            f"to depth {n_t + n_a}")
+        return rows, error
+
     def _score_chunk(self, batch, proteins, depth):
-        if len(batch) > self._batch_cap():
+        if len(batch) > self._chunk_cap(proteins):
             rows, error, start = [], None, 0
             while start < len(batch):
                 # A left-hand request can reduce the cap again. Recheck before
                 # sending the remaining work, preserving every original slot.
-                count = min(self._batch_cap(), len(batch) - start)
+                count = min(self._chunk_cap(proteins), len(batch) - start)
                 part, problem = self._score_chunk(batch[start:start+count], proteins, depth)
                 rows.extend(part if part is not None else [None] * count)
                 error = error or problem
@@ -913,6 +1025,15 @@ class Miner:
     def _batch_cap(self) -> int:
         cap = max(1, self.max_pairs // (len(self.targets) + len(self.antitargets)))
         return min(cap, max(1, int(os.environ.get("NOVA_BATCH", 96))))
+
+    def _chunk_cap(self, proteins) -> int:
+        """Molecules per HTTP request for a read at this depth.
+
+        The oracle's own ceiling is on pairs, so a shallower read may carry
+        more molecules. Splitting by the full-depth cap would be safe but would
+        send three times as many requests as the screen needs.
+        """
+        return max(1, int(self.max_pairs // max(1, len(proteins))))
 
     def _round_size(self, after: float = 0.0) -> int:
         """E6: calibrate with a probe, then spread the budget over several rounds.
