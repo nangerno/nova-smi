@@ -112,6 +112,14 @@ SHADOW_BLEND = min(1.0, max(0.0, float(os.environ.get("NOVA_SHADOW_BLEND", "0.65
 # rounds buy surrogate updates and earlier measured portfolios for no throughput.
 PROBE_BATCH = max(4, int(os.environ.get("NOVA_PROBE_BATCH", 16)))
 ROUNDS_TARGET = max(1, int(os.environ.get("NOVA_ROUNDS_TARGET", 6)))
+# Molecules one round may carry, before `_batch_cap` applies the oracle's pair
+# ceiling and `_round_size` applies the measured latency clamp. Defaults to the
+# pair cap itself, which leaves the real limit to the two mechanisms that know
+# the depth and the clock. The 96 this replaced was inherited untuned, and it
+# bound every round: sized for an oracle whose cost is linear in pairs, where
+# a wider request buys nothing, it is pure loss on a sharded one where the
+# blueprint's own guidance is that "many pairs cost about as much as one".
+BATCH_CEILING = max(1, int(os.environ.get("NOVA_BATCH", MAX_PAIRS)))
 SEED = int(os.environ.get("NOVA_SEED", 0)) or int(T_START * 1000) % (2 ** 31)
 
 
@@ -231,6 +239,15 @@ class LatencyModel:
         else:
             estimate = float(np.median(ss / ns)) * pairs
         return max(0.01, float(estimate))
+
+    def last_seconds(self) -> float:
+        """Wall seconds the most recent read took, or 0 before the first.
+
+        The pace a round sets, measured. Callers that want to spend a fraction
+        of a round on something else cannot read that off the batch ceiling,
+        which is a pair limit a slow oracle never reaches.
+        """
+        return float(self.obs[-1][1]) if self.obs else 0.0
 
     def fit_within(self, seconds: float, cap: int) -> int:
         lo, hi = 0, max(0, cap)
@@ -1096,7 +1113,12 @@ class Miner:
         if len(records) < self.n_final:
             return
         values = [record["y"] for record in records]
-        budget = max(2.0, self.post_s if final else 0.08 * self.latency.predict(self._batch_cap()))
+        # 8% of what a round's reads actually took: packing must not outgrow
+        # the reads it packs. Paced off a measurement rather than off
+        # `_batch_cap`, which is now a pair ceiling and no longer the size of
+        # any particular round.
+        pace = self.latency.last_seconds() or self.latency.predict(self._batch_cap())
+        budget = max(2.0, self.post_s if final else 0.08 * pace)
         # First measured write is worth a longer packing attempt.
         if self.written_names is None:
             budget = max(budget, 8.0 if final else 4.0)
@@ -1159,8 +1181,34 @@ class Miner:
         write_json_atomic(os.path.join(OUTPUT_DIR, "miner_ledger.json"), ledger)
 
     def _batch_cap(self) -> int:
-        cap = max(1, self.max_pairs // (len(self.targets) + len(self.antitargets)))
-        return min(cap, max(1, int(os.environ.get("NOVA_BATCH", 96))))
+        """Molecules one round may carry.
+
+        The oracle's ceiling is on (molecule, protein) pairs in a single
+        request, so how many molecules it admits depends on the depth that
+        request is read at. A screened round reads the targets for the whole
+        batch and buys the antitargets only for the fraction it promotes, so
+        its widest request is the target-only read -- one pair per molecule,
+        not one per protein. Sizing every round by full depth left most of the
+        permitted request unused: at one target and two antitargets it asked
+        for 96 of the 512 pairs allowed.
+
+        A ceiling, not a demand. `_score_chunk` still splits anything wider
+        than one request and `_round_size` still clamps by measured latency, so
+        where a request's cost grows with its width the round stays
+        time-limited and this changes nothing. It binds only where that cost is
+        flat in the width, which is the regime a sharded oracle is in.
+
+        The promoted request is not the binding one: SCREEN_KEEP of a batch at
+        antitarget depth is 0.66 pairs per molecule here against the screen's
+        1.0, and `_score_chunk` would split it even if it were.
+        """
+        depth = len(self.targets) + len(self.antitargets)
+        # Asked of a full-width batch: whether this round screens turns on the
+        # round number and the antitargets, not on a size we have yet to pick.
+        if self._screening(BATCH_CEILING):
+            depth = max(1, len(self.targets))
+        cap = max(1, self.max_pairs // max(1, depth))
+        return min(cap, BATCH_CEILING)
 
     def _chunk_cap(self, proteins) -> int:
         """Molecules per HTTP request for a read at this depth.
@@ -1189,11 +1237,27 @@ class Miner:
         cap = self._batch_cap()
         if not self.latency.calibrated():
             return min(cap, PROBE_BATCH, self.latency.fit_within(room, cap))
-        left = max(1, ROUNDS_TARGET - len(self.ledger["rounds"]))
-        if left > 1:
-            # Never slice below a handful of molecules: a slice that cannot fill
-            # one request would stop sending while the budget is still open.
-            room = min(room, max(room / left, 4.0 * self.latency.predict(1)))
+        # Keep room for the rounds ROUNDS_TARGET was chosen to give, and never
+        # for fewer than three. Past the planned rounds the batch ceiling used
+        # to be the only thing bounding a round's duration, and it bound it
+        # tightly: rounds 6-9 of runs/b1800_s1 each read exactly the 96 the
+        # ceiling allowed, where the clock would have allowed 294. Now that the
+        # ceiling is the oracle's pair cap it bounds width and not time at all,
+        # so without a slice one round would swallow the whole remaining
+        # budget -- and a round is also the surrogate's refit and the write
+        # cadence, so trading three refits for one wider read is a loss
+        # wherever the read is not actually cheaper.
+        #
+        # Where request cost grows with width, slicing reproduces the width the
+        # ceiling was tuned to: 813s of room at the 0.80s per nominal pair that
+        # run screened at gives 98, against the old 96, so the change is inert
+        # there. Where cost is flat in width, a third of the room still covers
+        # the widest read, the clock stops binding, and the round grows to the
+        # pair cap -- which is the whole point.
+        left = max(3, ROUNDS_TARGET - len(self.ledger["rounds"]))
+        # Never slice below a handful of molecules: a slice that cannot fill
+        # one request would stop sending while the budget is still open.
+        room = min(room, max(room / left, 4.0 * self.latency.predict(1)))
         return self.latency.fit_within(room, cap)
 
     def _driver(self) -> None:
