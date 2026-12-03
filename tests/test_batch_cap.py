@@ -11,6 +11,20 @@ time-limited where a request's cost grows with its width (what this box's
 single-GPU oracle does, measured at ~1.5 s/pair), and may grow to the pair cap
 only where that cost is flat in the width (what a sharded oracle does).
 
+What this file cannot reach, and where that was covered instead: a round of
+512 is unreachable on a linear-cost oracle, because `fit_within` clamps it to
+what the clock allows (~98 at 1800s). Forcing one by declaring a 12000s budget
+put a full-width request through the real oracle, which logged
+
+    targets=3 molecules=170 predictions=510/510   # full depth, at the cap
+    targets=1 molecules=512 predictions=512/512   # screen depth, == max_batch
+
+so both widths are served whole, and the 512 case sits exactly on the server's
+`len(units) > max_batch` boundary. No 413, no truncation, no retry. The paired
+1800s A/B that the clamp lift is inert under is seed 1 of runs/cand3_s1_b512
+against cand3_s1_b96: 1.1629 against 1.1498, 274 valued against 269, same 24
+requests and 10 writes, no errors either side.
+
     python3 -I tests/test_batch_cap.py [tree]
 """
 import os, sys
