@@ -16,6 +16,14 @@ slot is one core, and sleeping models an occupied slot exactly while letting a
 4-core box stand in for the pod's 12.  Every arm is scaled by the same factor,
 so reported figures are in real pod seconds.
 
+Known limitation, found by running the real thing afterwards: the replay
+predicts the *stall* well and the *cost* badly. Sleeping models an occupied
+slot exactly for FIFO scheduling, but not the memory-bandwidth contention of
+ten concurrent rdkit fingerprinting tasks running against live generation. The
+replay put share 1.0 at an 11% later block table; on the pod it was +59%
+(56.4 s -> 89.8 s). Treat the build_s column as a lower bound, and the reason
+LANE_SHARE now defaults to 0.
+
     python3 -I test_starvation.py [--scale 0.25] [--variant /root/nova-smi]
 """
 from __future__ import annotations
@@ -223,7 +231,10 @@ def main():
     check("share 1.0 removes most of the stall",
           l10["longest_gap_s"] < 0.25 * base["longest_gap_s"],
           f"{l10['longest_gap_s']:.1f}s vs {base['longest_gap_s']:.1f}s")
-    check("share 1.0 costs little block-table delay",
+    # A property of the replay, not a prediction about the miner: the pod
+    # measured +59% for this arm. Kept so a change in the replay's own cost
+    # model is visible, not as evidence the bound is cheap.
+    check("share 1.0 costs little block-table delay IN THE REPLAY ONLY",
           l10["build_s"] < 1.25 * base["build_s"],
           f"{l10['build_s']:.1f}s vs {base['build_s']:.1f}s")
     # The pool saturates either way and the fingerprinting work is fixed, so by

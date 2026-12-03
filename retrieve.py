@@ -27,13 +27,24 @@ ROLE_CAP = 6_000_000           # materialised role rows; 256 B each, so ~1.5 GB 
 QUERY_SHARE = 0.10             # at most this share of elapsed wall time spent in cold queries
 QUERY_GRACE = 8.0              # ...plus a flat allowance, so the first rounds are not starved
 # Share of the shared process pool the block-table build may hold queued at
-# once, as a fraction of its workers; 0 restores the old unbounded `pexec.map`.
-# At 1.0 the build still gets most of the pool -- it only stops being an
-# unbroken FIFO backlog -- which measured as 87% less generation stall for 11%
-# later block table (tests/test_starvation.py). Lower shares buy a bigger
-# early pool at a block table that arrives twice to four times later, which is
-# a real trade and not validated.
-LANE_SHARE = max(0.0, float(os.environ.get("NOVA_RETRIEVE_LANE_SHARE", "1.0")))
+# once, as a fraction of its workers. 0, the default, uses `pexec.map`, which
+# queues every chunk at once.
+#
+# Off by default because the trade measured badly. `_build_chunks` describes
+# the stall an unbounded map causes -- 54.2 s of zero candidate generation
+# inside a 61.2 s build -- but closing it bought nothing here. Live on the pod
+# at seed 1, share 1.0 took the block table from 56.4 s to 89.8 s (+59%, where
+# the scheduling replay had predicted +11%) and left the pool unchanged at both
+# decision points: 22_983 against 24_726 at round 1, and both at the 60_000 cap
+# by round 2. Fingerprinting work is fixed and the pool stays saturated, so the
+# bound moves generation in time without adding any; on this harness that cost
+# 33 s of retrieval availability for no gain.
+#
+# Kept as a switch because the stall is real and what it costs scales with how
+# fast rounds arrive. A validator measuring ~10x more molecules per second
+# takes its first several rounds inside the stall window, where the frozen pool
+# is a few thousand rather than 23_000. That case is untested either way.
+LANE_SHARE = max(0.0, float(os.environ.get("NOVA_RETRIEVE_LANE_SHARE", "0")))
 
 _GEN = rdFingerprintGenerator.GetMorganGenerator(radius=FP_RADIUS, fpSize=FP_BITS)
 
@@ -66,8 +77,9 @@ def _build_chunks(pexec, parts, lanes):
     Keeping only `lanes` chunks queued leaves the rest of the pool reachable
     for generation. Fingerprinting work is unchanged and the pool stays
     saturated, so this moves generation in time rather than adding any; what it
-    removes is the unbroken stall (measured: 54 s of a 61 s build at share 1.0,
-    for an 11% later table -- tests/test_starvation.py).
+    removes is the unbroken stall (54.2 s of a 61.2 s build). Off by default:
+    the replay put the cost at an 11% later table, the pod measured +59%, and
+    the pool at the rounds that consume it did not move. See LANE_SHARE.
 
     Results are returned in `parts` order, not completion order, so the block
     table's row order stays a function of the seed alone.

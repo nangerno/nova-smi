@@ -34,7 +34,8 @@ check("entropy-seed pool cap is min(), not max()",
       "min(len(order), max_reserve + n)" in src)
 check("entropy seed returns a 4-tuple on budget exhaustion",
       "return [], [], {}, []" in src)
-check("retrieve exposes LANE_SHARE defaulting to 1.0", r.LANE_SHARE == 1.0, str(r.LANE_SHARE))
+check("retrieve exposes LANE_SHARE defaulting to 0 (bound off)",
+      r.LANE_SHARE == 0.0, str(r.LANE_SHARE))
 check("_build_chunks present", callable(getattr(r, "_build_chunks", None)))
 check("role eviction no longer clears the neighbour cache",
       "self._nn.clear()" not in inspect.getsource(r.Retriever._role))
