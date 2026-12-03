@@ -8,8 +8,10 @@ No affinity labels, preferred blocks, or external molecular lists are loaded.
 """
 from __future__ import annotations
 
+import os
 import threading
 import time
+from concurrent.futures import FIRST_COMPLETED, wait
 
 import numpy as np
 from rdkit import Chem, RDLogger
@@ -24,6 +26,14 @@ CHUNK = 20_000                 # blocks per parallel fingerprinting task
 ROLE_CAP = 6_000_000           # materialised role rows; 256 B each, so ~1.5 GB of role matrices
 QUERY_SHARE = 0.10             # at most this share of elapsed wall time spent in cold queries
 QUERY_GRACE = 8.0              # ...plus a flat allowance, so the first rounds are not starved
+# Share of the shared process pool the block-table build may hold queued at
+# once, as a fraction of its workers; 0 restores the old unbounded `pexec.map`.
+# At 1.0 the build still gets most of the pool -- it only stops being an
+# unbroken FIFO backlog -- which measured as 87% less generation stall for 11%
+# later block table (tests/test_starvation.py). Lower shares buy a bigger
+# early pool at a block table that arrives twice to four times later, which is
+# a real trade and not validated.
+LANE_SHARE = max(0.0, float(os.environ.get("NOVA_RETRIEVE_LANE_SHARE", "1.0")))
 
 _GEN = rdFingerprintGenerator.GetMorganGenerator(radius=FP_RADIUS, fpSize=FP_BITS)
 
@@ -40,6 +50,37 @@ def _pack(ids, smiles):
         keep.append(mid)
     return (np.asarray(keep, dtype=np.int64),
             np.vstack(rows) if rows else np.zeros((0, FP_BITS // 8), dtype=np.uint8))
+
+
+def _build_chunks(pexec, parts, lanes):
+    """Fingerprint `parts` with at most `lanes` chunks queued in the shared pool.
+
+    `pexec.map` submits every chunk at once (Executor.map is a comprehension
+    over submit) and the pool's work queue is FIFO, so every generation job
+    submitted afterwards waits behind the *whole* build. `pump_generation`
+    turns that from a slowdown into a stop: it tops the queue up only while
+    `len(gen_futs) < 2*workers`, and starved futures never complete, so it
+    stops submitting at all. Generation is the miner's only source of new
+    molecules, so the pool stops growing for the build's full duration.
+
+    Keeping only `lanes` chunks queued leaves the rest of the pool reachable
+    for generation. Fingerprinting work is unchanged and the pool stays
+    saturated, so this moves generation in time rather than adding any; what it
+    removes is the unbroken stall (measured: 54 s of a 61 s build at share 1.0,
+    for an 11% later table -- tests/test_starvation.py).
+
+    Results are returned in `parts` order, not completion order, so the block
+    table's row order stays a function of the seed alone.
+    """
+    out, pending, at = {}, {}, 0
+    while at < len(parts) or pending:
+        while at < len(parts) and len(pending) < lanes:
+            pending[pexec.submit(fp_chunk, parts[at])] = at
+            at += 1
+        done, _ = wait(pending, return_when=FIRST_COMPLETED)
+        for future in done:
+            out[pending.pop(future)] = future.result()
+    return [out[i] for i in range(len(parts))]
 
 
 def fp_chunk(ids):
@@ -61,7 +102,12 @@ class BlockTable:
             keep, fp = _pack(ids, smiles)
         else:
             parts = [ids[i:i + CHUNK] for i in range(0, len(ids), CHUNK)]
-            got = list(pexec.map(fp_chunk, parts))
+            workers = int(getattr(pexec, "_max_workers", 0) or 0)
+            lanes = int(round(LANE_SHARE * workers)) if LANE_SHARE > 0 else 0
+            if lanes > 0:
+                got = _build_chunks(pexec, parts, min(max(1, lanes), len(parts)))
+            else:
+                got = list(pexec.map(fp_chunk, parts))
             n = sum(len(k) for k, _ in got)
             keep = np.empty(n, dtype=np.int64)
             fp = np.empty((n, FP_BITS // 8), dtype=np.uint8)   # filled in place: no vstack copy
@@ -161,8 +207,15 @@ class Retriever:
             # Drop the matrices rather than refuse the role: they are a gather away from the table,
             # so rebuilding one costs a memcpy, while refusing it costs the operator for a whole
             # reaction (the bug that made the first share curve meaningless).
+            #
+            # The neighbour cache is kept. A cached (role, mid) answer is a
+            # function of the role pool and the block table, both fixed for the
+            # whole run, so no matrix eviction can invalidate one. Clearing it
+            # turned every earlier cold query into a cold query again, and since
+            # cold queries are what the wall-clock share in `nearest` meters,
+            # that silently exhausted the budget and switched retrieval -- 0.75
+            # of the search -- off for the rest of the run.
             self._idx.clear()
-            self._nn.clear()
             self._rows = 0
         idx = RoleIndex(role, pool, self.table)
         self._idx[role] = idx

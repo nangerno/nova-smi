@@ -105,14 +105,25 @@ def _greedy_value_seed(recs, values, n, tanimoto_max, max_reserve, rxn_soft_cap)
     return chosen, fps, keys, reserve[:max_reserve]
 
 
-def _entropy_aware_seed(recs, values, n, tanimoto_max, max_reserve, value_weight=0.15):
+def _entropy_aware_seed(recs, values, n, tanimoto_max, max_reserve, value_weight=0.15,
+                        stop_by=None):
     """E5b: seed by AP-entropy gain (light value tie-break) so swaps can clear the line.
 
     Pure value-greedy often lands ~0.30 entropy on retrieve-heavy pools and then
     cannot repair with a short reserve. This builds a high-entropy scaffold first.
+
+    Costly and therefore clocked: it scores the interim entropy of the growing
+    set for every remaining candidate at every one of the n positions, which
+    measured 6.0 s for 400 records. Unclocked it made `select`'s whole-call
+    budget meaningless -- a 1 s budget took 17.4 s -- and `write_fallback`
+    passes 6 s over a pool that can hold 60_000 records, on the dispatch thread
+    in the opening seconds. Returning fewer than n chosen reads as "this seed
+    did not work", which the caller already handles.
     """
     order = list(np.argsort(-values))
-    pool_n = min(len(order), max(len(order), max_reserve + n))
+    # The head of the value order, not all of it: `max` here instead of `min`
+    # made this cap inert, so a 60_000-record pool was scanned in full.
+    pool_n = min(len(order), max_reserve + n)
     pool = order[:pool_n]
     chosen, fps, keys = [], [], {}
     counts = np.zeros(N_AP, dtype=np.float64)
@@ -121,6 +132,8 @@ def _entropy_aware_seed(recs, values, n, tanimoto_max, max_reserve, value_weight
     v_min = float(np.min(values)) if len(values) else 0.0
     v_span = max(v_max - v_min, 1e-9)
     while len(chosen) < n and remaining:
+        if stop_by is not None and time.time() > stop_by:
+            return [], [], {}, []                   # out of budget: not an admissible seed
         best_i, best_score, best_fp = None, -np.inf, None
         for idx, i in enumerate(remaining):
             r = recs[i]
@@ -159,6 +172,19 @@ def select(recs, values, n: int, tanimoto_max: float, entropy_min: float,
     `seconds` (>0) bounds the swap loop. If repairs cannot finish in that budget,
     return no portfolio and preserve the previous validated checkpoint."""
     values = np.asarray(values, dtype=np.float64)
+    # `seconds` is the budget for this call, not for one swap loop. There are up
+    # to four loops here (two margins x two seeds), and handing each the full
+    # budget let a 3 s allowance spend 12 s of swaps plus an unbounded seed. The
+    # caller sizes that allowance against the time left before the deadline, so
+    # overrunning it is how the final write gets killed before it lands.
+    stop_by = (time.time() + seconds) if seconds > 0 else None
+
+    def left() -> float:
+        """Budget still available, or 0.0 for 'unbounded' as before."""
+        if stop_by is None:
+            return 0.0
+        return max(0.0, stop_by - time.time())
+
     # Prefer value-greedy + swaps (higher mean). Only fall back to entropy-aware
     # reseeding when that path cannot clear the entropy line. Then soften margin.
     margins = [margin]
@@ -168,9 +194,11 @@ def select(recs, values, n: int, tanimoto_max: float, entropy_min: float,
     for use_margin in margins:
         target = entropy_min + use_margin
         for use_entropy_seed in (False, True):
+            if stop_by is not None and left() <= 0.0:
+                return best if best is not None else (None, None)
             if use_entropy_seed:
                 chosen, fps, keys, reserve = _entropy_aware_seed(
-                    recs, values, n, tanimoto_max, max_reserve)
+                    recs, values, n, tanimoto_max, max_reserve, stop_by=stop_by)
             else:
                 chosen, fps, keys, reserve = _greedy_value_seed(
                     recs, values, n, tanimoto_max, max_reserve, rxn_soft_cap)
@@ -185,7 +213,7 @@ def select(recs, values, n: int, tanimoto_max: float, entropy_min: float,
             result = _swap_improve(
                 recs, values, n, tanimoto_max,
                 list(chosen), list(fps), dict(keys), list(reserve),
-                A.copy(), c.copy(), H, target, max_swaps, seconds)
+                A.copy(), c.copy(), H, target, max_swaps, left())
             if result[0] is not None:
                 # Prefer stricter margin + value-greedy when available.
                 if use_margin == margin and not use_entropy_seed:

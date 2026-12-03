@@ -85,6 +85,22 @@ SCREEN_KEEP_MIN = int(os.environ.get("NOVA_SCREEN_KEEP_MIN", "4"))
 # The first rounds are the surrogate's only evidence; read them at full depth.
 SCREEN_FROM_ROUND = int(os.environ.get("NOVA_SCREEN_FROM_ROUND", "2"))
 SCREEN_MIN_BATCH = int(os.environ.get("NOVA_SCREEN_MIN_BATCH", "8"))
+# E8: the screen measures the target for a whole batch and buys the antitargets
+# only for the survivors, so two thirds of every batch leaves behind a real
+# target reading that was being thrown away. Calibrate selectivity against the
+# target reading on the molecules that have both, then refit on the rest as
+# noisy observations. Restores the training signal the screen gives up -- the
+# one cost the offline screen estimate could not see -- at no oracle cost.
+SCREEN_AUX = os.environ.get("NOVA_SCREEN_AUX", "1") not in ("0", "false", "False", "no", "")
+# Enough paired points that the slope is not fitted on a single round.
+SCREEN_AUX_MIN = int(os.environ.get("NOVA_SCREEN_AUX_MIN", "40"))
+# Cap the imputed block so an exact Cholesky stays affordable late in a run.
+SCREEN_AUX_MAX = int(os.environ.get("NOVA_SCREEN_AUX_MAX", "1200"))
+# Below this target-to-selectivity correlation the imputation is not trusted.
+SCREEN_AUX_MIN_R = float(os.environ.get("NOVA_SCREEN_AUX_MIN_R", "0.3"))
+# Scales the calibration residual into the per-observation noise. Above 1 trusts
+# the imputed values less than the fit says; 0 would claim they are exact.
+SCREEN_AUX_NOISE = max(0.1, float(os.environ.get("NOVA_SCREEN_AUX_NOISE", "1.0")))
 RXN_TEMP = 0.50
 # E5 shadow-uplift: oracle share for portfolio-feasible replacements (after first measured write).
 PORTFOLIO_SHARE = min(0.45, max(0.0, float(os.environ.get("NOVA_PORTFOLIO_SHARE", "0.30"))))
@@ -258,6 +274,9 @@ class Miner:
         self.keys_seen = set()
         self.scored = []
         self.scored_keys = set()
+        # E8: molecules the screen declined, each carrying its target reading.
+        self.screened_out = []
+        self.screened_keys = set()
         self.inflight = {}
         self.elites = []
         self.probe_seeds = []
@@ -797,9 +816,17 @@ class Miner:
             rows[i] = {"smiles": batch[i]["smiles"],
                        "scores": target_metrics + list(metrics)}
         # A molecule we chose not to pay for is not a failed read: taking it out
-        # of the pool stops the caller queueing it for a retry.
-        for _, i, _ in ranked[keep:]:
-            batch[i]["retried"] = True
+        # of the pool stops the caller queueing it for a retry. Its target
+        # reading is kept (E8) -- it was measured, and the surrogate can use it.
+        for value, i, _ in ranked[keep:]:
+            record = batch[i]
+            record["retried"] = True
+            record["declined"] = True
+            record["target_y"] = value
+            key = record.get("inchikey")
+            if SCREEN_AUX and key and key not in self.screened_keys:
+                self.screened_keys.add(key)
+                self.screened_out.append(record)
         log(f"screen: {len(batch)} read at depth {n_t}, {len(survivors)} promoted "
             f"to depth {n_t + n_a}")
         return rows, error
@@ -878,6 +905,10 @@ class Miner:
                 self.ledger["pairs_delivered"] += len(pic50)
                 new.append(record)
                 got += 1
+            elif record.get("declined"):
+                # Declined by the screen, not a failed read: counting these as
+                # failures hid the real failure rate behind the screen's work.
+                self.ledger["declined"] = self.ledger.get("declined", 0) + 1
             else:
                 self.ledger["failed"] += 1
                 if not record.get("retried"):
@@ -913,12 +944,114 @@ class Miner:
         log(f"round {len(self.ledger['rounds'])}: {got}/{len(batch)} in {seconds:.1f}s; "
             f"scored={len(self.scored)} best={best} pool={len(self.pool)}")
 
+    def _screen_calibration(self):
+        """Least squares selectivity ~ c0 + c1 * target reading, fitted on this run.
+
+        Every fully measured molecule supplies both terms, so the relation is
+        fitted from the run's own readings rather than assumed; the residual
+        spread it leaves is what the imputed observations are given as noise.
+        Returns ((c0, c1), residual sd) or None while the fit is too thin.
+        """
+        n_t = len(self.targets)
+        xs, ys = [], []
+        for record in self.scored:
+            pic50 = record.get("pic50")
+            if not isinstance(pic50, list) or len(pic50) < n_t:
+                continue
+            xs.append(sum(pic50[:n_t]) / n_t)
+            ys.append(record["y"])
+        if len(xs) < SCREEN_AUX_MIN:
+            return None
+        x = np.asarray(xs, dtype=np.float64)
+        y = np.asarray(ys, dtype=np.float64)
+        if not np.isfinite(x).all() or not np.isfinite(y).all() or x.std() < 1e-6:
+            return None
+        design = np.column_stack([np.ones(len(x)), x])
+        try:
+            coef, *_ = np.linalg.lstsq(design, y, rcond=None)
+        except np.linalg.LinAlgError:
+            return None
+        if not np.isfinite(coef).all():
+            return None
+        # Rails, not tuning. The promoted molecules are the top of each batch by
+        # target reading, so the relation is fitted on a restricted range and
+        # extrapolated below it. That is tolerable while the relation holds, and
+        # actively misleading if it does not: a negative slope would rank the
+        # declined molecules backwards, and a weak one would feed the surrogate
+        # noise dressed as evidence. Either way, decline to impute.
+        correlation = float(np.corrcoef(x, y)[0, 1]) if len(x) > 2 else 0.0
+        if coef[1] <= 0.0 or not math.isfinite(correlation) or correlation < SCREEN_AUX_MIN_R:
+            return None
+        resid = y - design @ coef
+        # Two parameters consumed; below that the residual sd is meaningless.
+        dof = max(1, len(x) - 2)
+        sd = float(math.sqrt(float(resid @ resid) / dof))
+        if not math.isfinite(sd):
+            return None
+        return (float(coef[0]), float(coef[1])), sd
+
+    def _aux_observations(self):
+        """E8: the screen's declined molecules, as imputed noisy observations.
+
+        A declined molecule has a measured target reading and no antitargets,
+        so its selectivity is unknown but strongly constrained: on this run's
+        own fit the target reading explains most of it. Handing those rows to
+        the surrogate with the calibration residual as their noise gives it
+        roughly three times the observations per round -- the screen reads a
+        whole batch and promotes a third -- without buying a single extra pair.
+        The imputed rows never reach `scored`, so the portfolio, the elites and
+        the submitted set are still chosen from measured values only.
+        """
+        if not (SCREEN_AUX and self.screened_out):
+            return None
+        calibration = self._screen_calibration()
+        if calibration is None:
+            return None
+        (c0, c1), resid_sd = calibration
+        recs = [record for record in self.screened_out
+                if record["inchikey"] not in self.scored_keys
+                and math.isfinite(record.get("target_y", float("nan")))]
+        if not recs:
+            return None
+        # A measurement must never be displaced by an estimate. The GP thins its
+        # training set to `max_obs` without knowing which rows are imputed, so
+        # the room left over after the real observations is the whole allowance.
+        # This binds only on the validator, which reads an order of magnitude
+        # more molecules than a local run and so fills `max_obs` with real ones.
+        allowance = min(SCREEN_AUX_MAX, max(0, self.model.max_obs - len(self.scored)))
+        if allowance <= 0:
+            return None
+        if len(recs) > allowance:
+            # Mirror the GP's own thinning: keep the strongest half outright,
+            # sample the rest, so the top of the space stays densely observed.
+            order = sorted(range(len(recs)), key=lambda i: -recs[i]["target_y"])
+            half = allowance // 2
+            keep = set(order[:half])
+            remainder = order[half:]
+            extra = self.nprng.choice(len(remainder), allowance - half, replace=False)
+            keep.update(remainder[i] for i in extra)
+            recs = [recs[i] for i in sorted(keep)]
+        ys = [c0 + c1 * record["target_y"] for record in recs]
+        return recs, ys, max(resid_sd * SCREEN_AUX_NOISE, 1e-3)
+
     def refit(self) -> None:
         if len(self.scored) < 12 or len(self.scored) == self.fitted_n:
             return
         started = time.time()
         tune = len(self.ledger["rounds"]) % 3 == 1 or not self.model.trained
-        if not self.model.fit(self.scored, [record["y"] for record in self.scored], tune=tune):
+        recs = self.scored
+        ys = [record["y"] for record in self.scored]
+        noise = None
+        aux = self._aux_observations()
+        if aux is not None:
+            aux_recs, aux_y, aux_sd = aux
+            recs = self.scored + aux_recs
+            ys = ys + aux_y
+            noise = np.concatenate([np.zeros(len(self.scored)),
+                                    np.full(len(aux_recs), aux_sd)])
+            self.ledger["aux_observations"] = len(aux_recs)
+            self.ledger["aux_noise_sd"] = round(aux_sd, 4)
+        if not self.model.fit(recs, ys, tune=tune, noise_sd=noise):
             return
         self.fitted_n = len(self.scored)
         # Outcomes are deterministic within the serving environment; measured
@@ -1001,8 +1134,11 @@ class Miner:
         records = list(self.pool.values())
         if len(records) < 4 * self.n_final:
             return False
+        # Bounded: this runs on the dispatch thread in the opening seconds, over
+        # a pool that can hold tens of thousands of records, and an unbounded
+        # entropy reseed there would hold up the first oracle round.
         indices, entropy = portfolio.select(records, self.nprng.random(len(records)), self.n_final,
-                                             self.tan_max, self.ent_min)
+                                             self.tan_max, self.ent_min, seconds=6.0)
         if indices is None:
             return False
         if write_json_atomic(os.path.join(OUTPUT_DIR, "result.json"),

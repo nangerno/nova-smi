@@ -100,14 +100,22 @@ def shadow_uplift(candidates, mean, sd, incumbents, tanimoto_max, entropy_min, m
     # Cap geometry work; keep optimistic + some random rows.
     if n > MAX_CANDIDATES:
         opt = np.argsort(-(mean + 2.0 * sd))
-        keep = list(opt[: MAX_CANDIDATES * 3 // 4])
+        # Every working row must be finite, the optimistic head included. A NaN
+        # mean or sd reaching expected_improvement makes the whole uplift NaN,
+        # and the caller reads that as "no uplift" and drops the shadow blend
+        # for the round. argsort puts NaN last, so the head is only polluted
+        # when fewer than three quarters of the cap are finite -- which is
+        # exactly the degraded case where losing the blend silently is worst.
+        keep = [i for i in opt[: MAX_CANDIDATES * 3 // 4] if finite[i]]
         rest = [i for i in opt[MAX_CANDIDATES * 3 // 4 :] if finite[i]]
         if rest:
             rng = np.random.default_rng(n + len(incumbents))
             keep += list(rng.choice(rest, min(len(rest), MAX_CANDIDATES - len(keep)), replace=False))
         work_idx = np.asarray(keep, dtype=int)
     else:
-        work_idx = np.arange(n, dtype=int)
+        work_idx = np.flatnonzero(finite)
+    if work_idx.size == 0:
+        return empty
     work = [candidates[i] for i in work_idx]
     feasible, _ = replacement_options(work, incumbents, tanimoto_max, entropy_min, margin=margin)
     values = [record["y"] for record in incumbents]

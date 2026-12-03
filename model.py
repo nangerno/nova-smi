@@ -53,8 +53,17 @@ class GP:
 
     # ---- fitting -----------------------------------------------------------
 
-    def fit(self, recs, y, tune: bool = True) -> bool:
+    def fit(self, recs, y, tune: bool = True, noise_sd=None) -> bool:
+        """Fit on observations of possibly differing quality.
+
+        `noise_sd` is an optional per-observation standard deviation in the
+        units of `y`, added to that row's diagonal on top of the fitted base
+        noise. It lets a caller mix exact readings with estimates: a row whose
+        value was imputed is still evidence about its region of the space, but
+        the kernel must not be asked to interpolate it exactly.
+        """
         y = np.asarray(y, dtype=np.float64)
+        noise_sd = None if noise_sd is None else np.asarray(noise_sd, dtype=np.float64)
         if len(recs) < 12:
             self.trained = False
             return False
@@ -67,6 +76,8 @@ class GP:
             keep = np.sort(np.concatenate([top, rest]))
             recs = [recs[i] for i in keep]
             y = y[keep]
+            if noise_sd is not None:
+                noise_sd = noise_sd[keep]
         X = to_csr(recs, self.n_bits)
         D = np.stack([r["desc"] for r in recs]).astype(np.float64)
         self.d_mu = D.mean(0)
@@ -78,11 +89,16 @@ class GP:
         x_sq = np.asarray(X.multiply(X).sum(1)).ravel()
         T = tanimoto(X, X, x_sq, x_sq)
         S = _sqdist(Dz, Dz) / Dz.shape[1]
+        extra = None if noise_sd is None else (noise_sd / self.y_sd) ** 2
         grid = GRID if (tune or not self.trained) else [self.hyper]
         best = None
         for (a, b, l, nz) in grid:
             K = a * T + b * np.exp(-S / (2 * l * l))
             K[np.diag_indices_from(K)] += nz
+            if extra is not None:
+                # Standardised, so this is comparable across the grid and the
+                # marginal likelihood still chooses the base noise honestly.
+                K[np.diag_indices_from(K)] += extra
             try:
                 c, low = cho_factor(K, lower=True, check_finite=False)
             except np.linalg.LinAlgError:
